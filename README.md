@@ -53,7 +53,9 @@ Check login and list the available interface IDs:
 ./run.sh test
 ```
 
-Capture the default set (LAN + Wi-Fi 5 GHz + Wi-Fi 2.4 GHz) into `./dumps/`:
+The default capture uses `1-lan` for LAN, `4-133` for 5 GHz Wi-Fi, and `1-ath0` for 2.4 GHz Wi-Fi. If your IDs differ, use the single-interface commands below with an ID from the list.
+
+**Save any captures you want to keep outside `./dumps/` before running the next command.** The default capture deletes earlier FritzDump recording directories and timestamped capture files in that folder.
 
 ```bash
 ./run.sh
@@ -95,7 +97,7 @@ shows `[Packet size limited during capture]` for the stripped payloads). Works
 for every target (`--to wireshark | ntopng | file | -`).
 
 ```bash
-./run.sh file 1-lan     # full capture (default)
+FRITZ_REDACT=false ./run.sh file 1-lan   # full capture
 FRITZ_REDACT=true ./run.sh file 1-lan   # redacted: headers only
 ```
 
@@ -104,7 +106,7 @@ The defaults below are what a FRITZ!Box 6591 reports:
 
 - LAN bridge: `1-lan`
 - Wi-Fi 5 GHz: `4-133`
-- Wi-Fi 2.4 GHz: `4-135`
+- Wi-Fi 2.4 GHz: `1-ath0`
 - WAN (example): `2-1`
 
 ## Dumps
