@@ -13,6 +13,8 @@ Supports both the old MD5 login and the current PBKDF2 login
 
 Author: arn-c0de · License: MIT
 
+Ask questions in [Discussions](https://github.com/arn-c0de/fritzdump/discussions), read the [contribution guide](CONTRIBUTING.md), or [report a security issue privately](SECURITY.md).
+
 ## How it works
 
 1. Authenticates against `login_sid.lua` (MD5 or PBKDF2 challenge/response).
