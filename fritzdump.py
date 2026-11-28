@@ -24,6 +24,7 @@ Notes:
 """
 
 import argparse
+import contextlib
 import getpass
 import hashlib
 import html as html_lib
@@ -44,7 +45,6 @@ import urllib.request
 
 DEFAULT_HOST = "fritz.box"
 BASE_DIR = Path(__file__).resolve().parent
-DUMP_DIR = BASE_DIR / "dumps"
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,255}$")
 MAX_FILTER_LEN = 512
@@ -70,32 +70,31 @@ def load_dotenv(path=None):
     if path is None:
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     values = {}
-    if not os.path.exists(path):
-        return values
     try:
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, _, val = line.partition("=")
-                val = val.strip()
-                if len(val) >= 2:
-                    if (val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'"):
-                        val = val[1:-1]
-                values[key.strip()] = val
-    except OSError:
-        pass
+        fh = open_private_file(path)
+    except FileNotFoundError:
+        return values
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            val = val.strip()
+            if len(val) >= 2 and val[0] in ("'", '"') and val[-1] == val[0]:
+                val = val[1:-1]
+            values[key.strip()] = val
     return values
 
 
 class RestrictedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Prevent redirects to non-http(s) schemes like file:// or gopher://."""
+    """Confine redirects to the configured router origin."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         parts = urllib.parse.urlparse(newurl)
-        if parts.scheme not in ("http", "https"):
-            raise urllib.error.HTTPError(newurl, code, f"Unsafe redirect to {parts.scheme}", headers, fp)
+        original = urllib.parse.urlparse(req.full_url)
+        if (parts.scheme, parts.netloc) != (original.scheme, original.netloc):
+            raise urllib.error.HTTPError(newurl, code, "Redirect outside configured origin refused", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -135,7 +134,10 @@ def read_limited_text(resp, limit=MAX_TEXT_RESPONSE):
 def http_get(opener, url, binary=False, timeout=10, max_text=MAX_TEXT_RESPONSE):
     req = urllib.request.Request(url, headers={"User-Agent": "fritzcap/1.0"})
     resp = opener.open(req, timeout=timeout)
-    return resp if binary else read_limited_text(resp, max_text)
+    if binary:
+        return resp
+    with resp:
+        return read_limited_text(resp, max_text)
 
 
 def validate_host(host):
@@ -156,54 +158,43 @@ def validate_capture_args(args):
         )
 
 
+def open_private_file(path):
+    fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fh = os.fdopen(fd, "r", encoding="utf-8")
+    mode = os.fstat(fd).st_mode
+    if not stat.S_ISREG(mode) or mode & 0o077:
+        fh.close()
+        raise ValueError(f"{path} must be a private regular file (chmod 600).")
+    return fh
+
+
 def read_password_file(path_text):
-    raw_path = Path(path_text).expanduser()
-    if raw_path.is_symlink():
-        raise ValueError("Password file must be a regular file, not a symlink.")
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(raw_path, flags)
-    except FileNotFoundError as exc:
-        raise ValueError("Password file does not exist.") from exc
-    except OSError as exc:
-        raise ValueError(f"Could not open password file: {exc}") from exc
-    with os.fdopen(fd, "r", encoding="utf-8") as fh:
-        st = os.fstat(fh.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("Password file must be a regular file.")
-        if st.st_mode & 0o077:
-            raise ValueError("Password file must not be readable by group/others.")
-        password = fh.readline(1024).rstrip("\r\n")
-    if not password:
-        raise ValueError("Password file is empty.")
+    with open_private_file(path_text) as fh:
+        password = fh.readline(1025).rstrip("\r\n")
+    if not password or len(password) > 1024:
+        raise ValueError("Password file contains an empty or oversized password.")
     return password
 
 
-def safe_capture_path(to):
+def open_capture_file(to):
     path = Path(to)
-    allowed_roots = (BASE_DIR, DUMP_DIR.resolve(strict=False))
     if path.is_absolute():
-        resolved = path.resolve(strict=False)
-    else:
-        resolved = (BASE_DIR / path).resolve(strict=False)
-    if not any(root == resolved or root in resolved.parents for root in allowed_roots):
-        raise ValueError("Capture output must stay inside the project dumps directory.")
-    if resolved.name.startswith(".") or resolved.suffix.lower() not in (".pcap", ".pcapng", ".eth"):
-        raise ValueError("Capture output must be a visible .pcap, .pcapng, or .eth file.")
-    if (BASE_DIR / ".git").resolve(strict=False) in resolved.parents:
-        raise ValueError("Refusing to write inside .git.")
-    if resolved.exists() and not resolved.is_file():
-        raise ValueError("Capture output path is not a regular file.")
-    if not resolved.parent.exists():
-        raise ValueError("Capture output directory does not exist.")
-    for parent in (resolved.parent, *resolved.parent.parents):
-        if parent in allowed_roots:
-            break
-        if parent.is_symlink():
-            raise ValueError("Refusing to write through a symlinked directory.")
-    return resolved
+        path = path.relative_to(BASE_DIR)
+    if (not path.parts or any(part.startswith(".") for part in path.parts)
+            or path.suffix.lower() not in (".pcap", ".pcapng", ".eth")):
+        raise ValueError("Expected a visible capture path inside the project.")
+    # Walk by directory descriptor so a renamed directory or symlink cannot
+    # redirect an open. Existing captures are never truncated.
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as cleanup:
+        parent = os.open(BASE_DIR, directory_flags)
+        cleanup.callback(os.close, parent)
+        for part in path.parts[:-1]:
+            parent = os.open(part, directory_flags, dir_fd=parent)
+            cleanup.callback(os.close, parent)
+        fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=parent)
+        return os.fdopen(fd, "wb")
 
 
 def get_challenge(opener, base):
@@ -231,8 +222,8 @@ def solve_challenge(challenge, password, allow_legacy=False):
         if not m:
             raise RuntimeError("Invalid PBKDF2 challenge format.")
         it1, it2 = int(m.group("iter1")), int(m.group("iter2"))
-        if it1 > MAX_ITERATIONS or it2 > MAX_ITERATIONS:
-            raise RuntimeError(f"PBKDF2 iterations too high ({it1}/{it2}).")
+        if not (1 <= it1 <= MAX_ITERATIONS and 1 <= it2 <= MAX_ITERATIONS):
+            raise RuntimeError(f"PBKDF2 iteration count invalid ({it1}/{it2}).")
         salt1, salt2 = bytes.fromhex(m.group("salt1")), bytes.fromhex(m.group("salt2"))
         hash1 = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt1, it1)
         hash2 = hashlib.pbkdf2_hmac("sha256", hash1, salt2, it2)
@@ -257,10 +248,12 @@ def solve_challenge(challenge, password, allow_legacy=False):
 
 def get_sid(opener, base, user, response):
     params = urllib.parse.urlencode({"username": user, "response": response})
-    xml = http_get(opener, f"{base}/login_sid.lua?version=2&{params}")
+    req = urllib.request.Request(f"{base}/login_sid.lua?version=2", data=params.encode("ascii"))
+    with opener.open(req, timeout=10) as resp:
+        xml = read_limited_text(resp)
     m = re.search(r"<SID>(.*?)</SID>", xml)
     sid = m.group(1) if m else "0" * 16
-    if set(sid) == {"0"}:
+    if not re.fullmatch(r"[0-9a-fA-F]{16}", sid) or sid == "0" * 16:
         raise RuntimeError(
             "Login failed. Check user/password and that the user has the "
             "'FRITZ!Box settings' permission (or use --user dslf-config)."
@@ -278,7 +271,8 @@ def list_interfaces(opener, base, sid):
     data = urllib.parse.urlencode({"sid": sid, "page": "cap", "lang": "en"}).encode()
     req = urllib.request.Request(f"{base}/data.lua", data=data,
                                  headers={"User-Agent": "fritzcap/1.0"})
-    raw = read_limited_text(opener.open(req, timeout=10))
+    with opener.open(req, timeout=10) as resp:
+        raw = read_limited_text(resp)
 
     seen, rows = set(), []
 
@@ -288,7 +282,9 @@ def list_interfaces(opener, base, sid):
 
     try:
         payload = json.loads(raw)
-        interfaces = payload.get("data", {}).get("snapshot", {}).get("interfaces", [])
+        for key in ("data", "snapshot", "interfaces"):
+            payload = payload.get(key) if isinstance(payload, dict) else None
+        interfaces = payload if isinstance(payload, list) else []
     except json.JSONDecodeError:
         interfaces = []
 
@@ -296,7 +292,7 @@ def list_interfaces(opener, base, sid):
         if not isinstance(item, dict):
             continue
         iid = item.get("name") or item.get("id") or item.get("ifaceorminor")
-        if not iid or iid in seen:
+        if not isinstance(iid, str) or not IFACE_RE.fullmatch(iid) or iid in seen:
             continue
         seen.add(iid)
         label_parts = [
@@ -318,7 +314,7 @@ def list_interfaces(opener, base, sid):
         if not btn:
             continue
         iid = html_lib.unescape(btn.group(1))
-        if iid in seen:
+        if not IFACE_RE.fullmatch(iid) or iid in seen:
             continue
         seen.add(iid)
         th = re.search(r"<th\b[^>]*>(.*?)</th>", tr, flags=re.IGNORECASE | re.DOTALL)
@@ -326,7 +322,7 @@ def list_interfaces(opener, base, sid):
 
     for m in re.finditer(r"ifaceorminor=([^&\"'\s>]+)", raw):
         iid = m.group(1)
-        if iid in seen:
+        if not IFACE_RE.fullmatch(iid) or iid in seen:
             continue
         seen.add(iid)
         label = clean_label(raw[max(0, m.start() - 220):m.start()])[-55:]
@@ -429,8 +425,11 @@ class PcapRedactor:
             frame = bytes(self._buf[hdr_len:hdr_len + incl_len])
             del self._buf[:hdr_len + incl_len]
             kept = self._redact(frame)
-            self._write(self._rec.pack(ts_sec, ts_usec, len(kept), orig_len))
-            self._write(kept)
+            self._write(self._rec.pack(ts_sec, ts_usec, len(kept), orig_len) + kept)
+
+    def finish(self):
+        if not self._header_done or self._buf:
+            raise RuntimeError("Capture ended with an incomplete pcap header or record.")
 
     def _redact(self, frame):
         """Return the leading header bytes of ``frame`` to keep (payload dropped)."""
@@ -438,7 +437,7 @@ class PcapRedactor:
             return self._redact_ethernet(frame)
         if self._linktype == 105:      # LINKTYPE_IEEE802_11 (Wi-Fi interfaces)
             return self._redact_dot11(frame)
-        return frame[:54]              # unknown link type: conservative fixed prefix
+        return b""                    # unknown framing: retain only record metadata
 
     def _redact_ethernet(self, frame):
         n = len(frame)
@@ -460,26 +459,26 @@ class PcapRedactor:
         before locating the SNAP-encapsulated EtherType and the IP header."""
         n = len(frame)
         if n < 24:
-            return frame
+            return b""
         fc0, fc1 = frame[0], frame[1]
         ftype = (fc0 >> 2) & 0x03
         subtype = (fc0 >> 4) & 0x0F
-        # Only data frames (type 2) encapsulate an LLC/SNAP+IP payload. Management
-        # and control frames carry no IP to hide, so keep them verbatim.
+        if ftype == 0:
+            return frame[:24]       # management frame bodies may contain SSIDs
         if ftype != 2:
-            return frame
-        # Null-data frames (subtypes 4 and 12) have no payload at all.
-        if subtype in (4, 12):
-            return frame
+            return b""              # variable control/extension frame layout
         hdr = 24
         if (fc1 & 0x03) == 0x03:    # ToDS && FromDS -> 4-address header (+addr4)
             hdr += 6
+        aggregate = False
         if subtype & 0x08:          # QoS data subtypes (8..15) carry a QoS control field
+            aggregate = n > hdr and bool(frame[hdr] & 0x80)
             hdr += 2
             if fc1 & 0x80:          # Order bit set on QoS data -> HT Control field
                 hdr += 4
         # LLC/SNAP: aa-aa-03 OUI 00-00-00 then the encapsulated EtherType.
-        if n >= hdr + 8 and frame[hdr:hdr + 2] == b"\xaa\xaa":
+        if (not aggregate and not frame[22] & 0x0f and not fc1 & 0x40 and n >= hdr + 8
+                and frame[hdr:hdr + 6] == bytes.fromhex("aaaa03000000")):
             etype = int.from_bytes(frame[hdr + 6:hdr + 8], "big")
             return self._keep_from_l3(frame, hdr + 8, etype, n)
         return frame[:hdr]          # no recognizable SNAP: keep only the MAC header
@@ -488,24 +487,49 @@ class PcapRedactor:
         """Given the L3 start offset and EtherType, return the bytes to keep
         (through the end of the L4 header; payload dropped)."""
         if etype == 0x0800 and n >= off + 20:  # IPv4
-            ihl = max((frame[off] & 0x0F) * 4, 20)
-            return frame[:self._l4_keep(frame, off + ihl, frame[off + 9], n)]
-        if etype == 0x86DD and n >= off + 40:  # IPv6 (no extension-header walk)
-            return frame[:self._l4_keep(frame, off + 40, frame[off + 6], n)]
-        # ARP and other small control frames carry no payload to hide: keep them.
-        if n <= 64:
-            return frame
+            ihl = (frame[off] & 0x0F) * 4
+            total = int.from_bytes(frame[off + 2:off + 4], "big")
+            if frame[off] >> 4 != 4 or ihl < 20 or total < ihl:
+                return frame[:off]
+            ip_end = off + ihl
+            end = min(n, off + total)
+            if int.from_bytes(frame[off + 6:off + 8], "big") & 0x1fff:
+                return frame[:min(ip_end, end)]
+            return frame[:self._l4_keep(frame, ip_end, frame[off + 9], end)]
+        if etype == 0x86DD and n >= off + 40 and frame[off] >> 4 == 6:
+            end = min(n, off + 40 + int.from_bytes(frame[off + 4:off + 6], "big"))
+            return frame[:self._l4_keep(frame, off + 40, frame[off + 6], end)]
         return frame[:off]  # unknown large frame: keep only the L2 header
 
     @staticmethod
     def _l4_keep(frame, ip_end, proto, n):
         """End offset to keep for a given L4 protocol (header only, no payload)."""
+        if ip_end >= n:
+            return n
         if proto == 6 and n >= ip_end + 20:  # TCP: data offset gives header length
             doff = max((frame[ip_end + 12] >> 4) * 4, 20)
             return min(ip_end + doff, n)
         if proto in (17, 1, 58):  # UDP / ICMPv4 / ICMPv6: 8-byte header
             return min(ip_end + 8, n)
         return min(ip_end, n)  # other protocols: keep the IP header only
+
+
+def stream_capture(resp, write, flush, redact):
+    if redact:
+        redactor = PcapRedactor(write)
+        write = redactor.feed
+    else:
+        # A router may return an HTML login/error page with HTTP status 200.
+        magic = resp.read(4)
+        if magic not in PcapRedactor.MAGIC and magic != bytes.fromhex("0a0d0d0a"):
+            raise RuntimeError("Router returned no recognizable capture header.")
+        write(magic)
+        flush()
+    while chunk := resp.read1(65536):
+        write(chunk)
+        flush()
+    if redact:
+        redactor.finish()
 
 
 def open_target(to):
@@ -523,24 +547,41 @@ def open_target(to):
         wireshark = shutil.which("wireshark")
         if not wireshark:
             raise RuntimeError("wireshark not found in PATH.")
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "HOME"):
+            if key in os.environ:
+                clean_env[key] = os.environ[key]
         proc = subprocess.Popen([wireshark, "-k", "-i", "-"],
-                                stdin=subprocess.PIPE, env=clean_env)
+                                stdin=subprocess.PIPE, env=clean_env, start_new_session=True)
         return proc.stdin.write, proc.stdin.flush, proc.stdin.close, proc
     if to == "ntopng":
         ntopng = shutil.which("ntopng")
         if not ntopng:
             raise RuntimeError("ntopng not found in PATH.")
         proc = subprocess.Popen([ntopng, "-i", "-"],
-                                stdin=subprocess.PIPE, env=clean_env)
+                                stdin=subprocess.PIPE, env=clean_env, start_new_session=True)
         return proc.stdin.write, proc.stdin.flush, proc.stdin.close, proc
     if to in ("-", "stdout"):
         return sys.stdout.buffer.write, sys.stdout.buffer.flush, lambda: None, None
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(safe_capture_path(to), flags, 0o600)
-    f = os.fdopen(fd, "wb")
+    f = open_capture_file(to)
     return f.write, f.flush, f.close, None
+
+def finish_consumer(proc):
+    # stdin has been closed. Give the reader time to process queued packets.
+    try:
+        status = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            status = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise RuntimeError("Capture consumer did not stop in time.") from None
+        if status == -signal.SIGTERM:
+            return
+    if status:
+        raise RuntimeError(f"Capture consumer exited with status {status}.")
+
 
 def main():
     dotenv = load_dotenv()
@@ -552,13 +593,18 @@ def main():
         val = cfg(name)
         if val is None:
             return default
-        return val.lower() in ("1", "true", "yes")
+        value = val.strip().lower()
+        if value in ("1", "true", "yes"):
+            return True
+        if value in ("0", "false", "no"):
+            return False
+        raise ValueError(f"Invalid boolean for {name}. Use true or false.")
 
     ap = argparse.ArgumentParser(description="Live capture from a FRITZ!Box")
     ap.add_argument("--host", default=cfg("FRITZ_HOST", DEFAULT_HOST),
                     help="box host/IP (default from .env / fritz.box)")
     ap.add_argument("--https", action="store_true",
-                    default=cfg_bool("FRITZ_HTTPS"),
+                    default=cfg_bool("FRITZ_HTTPS", True),
                     help="use HTTPS instead of HTTP (or FRITZ_HTTPS=true in .env)")
     ap.add_argument("--https-insecure", action="store_true",
                     default=cfg_bool("FRITZ_HTTPS_INSECURE"),
@@ -586,6 +632,8 @@ def main():
                          "to block downgrades); or FRITZ_ALLOW_LEGACY=true in .env")
     args = ap.parse_args()
 
+    if not args.list and not args.iface:
+        sys.exit("Please provide --iface (or run --list first).")
     if not args.user:
         sys.exit("No user. Set FRITZ_USER in .env or use --user.")
 
@@ -604,6 +652,8 @@ def main():
             "anyone on the network. Use HTTPS (--https, ideally with --cacert).",
             file=sys.stderr,
         )
+    if args.https_insecure and not args.https:
+        sys.exit("ERROR: --https-insecure requires HTTPS.")
     if args.cacert:
         if args.https_insecure:
             sys.exit("ERROR: use either --cacert or --https-insecure, not both.")
@@ -622,8 +672,7 @@ def main():
 
     challenge, blocktime = get_challenge(opener, base)
     if blocktime:
-        print(f"Note: box reports BlockTime {blocktime}s (too many failed logins).",
-              file=sys.stderr)
+        raise RuntimeError(f"Router login blocked. Retry after {blocktime} seconds.")
     sid = get_sid(opener, base, args.user,
                   solve_challenge(challenge, password, args.allow_legacy_login))
     print("Login ok.", file=sys.stderr)
@@ -631,9 +680,6 @@ def main():
     if args.list:
         list_interfaces(opener, base, sid)
         return
-
-    if not args.iface:
-        sys.exit("Please provide --iface (or run --list first).")
 
     q = urllib.parse.urlencode({
         "ifaceorminor": args.iface, "snaplen": args.snaplen,
@@ -644,7 +690,6 @@ def main():
 
     write, flush, close, proc = open_target(args.to)
     if args.redact:
-        write = PcapRedactor(write).feed
         print("[*] Redaction ON: payloads stripped; only packet headers "
               "(addresses, ports, sizes) are recorded.", file=sys.stderr)
     shutdown_requested = False
@@ -652,7 +697,9 @@ def main():
 
     def signal_handler(*_):
         nonlocal shutdown_requested
-        shutdown_requested = True
+        if not shutdown_requested:
+            shutdown_requested = True
+            raise KeyboardInterrupt
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
@@ -660,39 +707,41 @@ def main():
     print(f"Capture running on {args.iface} -> {args.to}. Stop with Ctrl-C.",
           file=sys.stderr)
     try:
-        resp = http_get(opener, cap_url, binary=True, timeout=None)
-        while not shutdown_requested:
-            # read1() hands back whatever one socket/chunk read yields instead of
-            # blocking until a full 65 KB has accumulated — on a low-rate link that
-            # accumulation is exactly what made the capture arrive in bursts. Pair
-            # it with flush() so each packet reaches the target the moment it lands.
-            chunk = resp.read1(65536)
-            if not chunk:
-                break
-            write(chunk)
-            flush()
-    except BrokenPipeError:
+        with http_get(opener, cap_url, binary=True, timeout=None) as resp:
+            stream_capture(resp, write, flush, args.redact)
+            raise RuntimeError("Router ended the live capture unexpectedly.")
+    except KeyboardInterrupt:
         pass
+    except BrokenPipeError:
+        if args.to in ("-", "stdout"):
+            # Avoid a second EPIPE when Python flushes stdout during shutdown.
+            with open(os.devnull, "wb") as discard:
+                os.dup2(discard.fileno(), sys.stdout.fileno())
     except Exception as exc:  # noqa: BLE001
         capture_error = exc
-        msg = re.sub(r"sid=[0-9a-f]{16,64}", "sid=***HIDDEN***", str(exc))
+        msg = re.sub(r"(?i)sid=[0-9a-f]{16,64}", "sid=***HIDDEN***", str(exc))
         print(f"\nERROR: {msg}", file=sys.stderr)
     finally:
-        if not shutdown_requested:
-            print("\n[*] Stopping capture...", file=sys.stderr)
+        shutdown_requested = True
+        print("\n[*] Stopping capture...", file=sys.stderr)
         try:
-            http_get(opener, stop_url, binary=True, timeout=5).read(1024)
+            with http_get(opener, stop_url, binary=True, timeout=5) as stop_response:
+                stop_response.read(1024)
         except Exception:  # noqa: BLE001
-            pass
+            print("WARNING: router did not confirm capture stop.", file=sys.stderr)
         try:
             close()
-        except Exception:  # noqa: BLE001
+        except BrokenPipeError:
             pass
+        except OSError as exc:
+            capture_error = exc
+            print(f"ERROR: closing capture output: {exc}", file=sys.stderr)
         if proc:
             try:
-                proc.terminate()
-            except Exception:  # noqa: BLE001
-                pass
+                finish_consumer(proc)
+            except RuntimeError as exc:
+                capture_error = exc
+                print(f"ERROR: {exc}", file=sys.stderr)
     if capture_error:
         sys.exit(1)
 
@@ -700,5 +749,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError, OSError, urllib.error.URLError, ssl.SSLError) as exc:
+    except (ValueError, RuntimeError, OSError, urllib.error.URLError, ssl.SSLError) as exc:
         sys.exit(f"ERROR: {exc}")

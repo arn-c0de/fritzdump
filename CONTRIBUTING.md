@@ -15,6 +15,7 @@ Replace private values with examples before posting commands or error messages. 
 3. Run these checks from the repository root.
 
    ```sh
+   python3 -m unittest -v
    python3 -m py_compile fritzdump.py
    bash -n run.sh
    ```

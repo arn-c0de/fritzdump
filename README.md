@@ -29,6 +29,9 @@ cp .env.example .env
 chmod 600 .env
 ```
 
+The launcher also accepts exported `FRITZ_*` variables without a `.env` file.
+Environment variables take precedence over entries in the file.
+
 Edit `.env` with your FRITZ!Box login:
 
 ```bash
@@ -55,13 +58,14 @@ Check login and list the available interface IDs:
 
 The default capture uses `1-lan` for LAN, `4-133` for 5 GHz Wi-Fi, and `1-ath0` for 2.4 GHz Wi-Fi. If your IDs differ, use the single-interface commands below with an ID from the list.
 
-**Save any captures you want to keep outside `./dumps/` before running the next command.** The default capture deletes earlier FritzDump recording directories and timestamped capture files in that folder.
+Each default capture creates a new recording directory under `./dumps/`.
 
 ```bash
 ./run.sh
 ```
 
-Stop with `Ctrl-C`.
+Stop with `Ctrl-C`. If the router closes a live stream, FritzDump reports an
+error. In group mode this also stops the remaining interfaces.
 
 ### Other modes
 
@@ -92,6 +96,9 @@ TCP/UDP/ICMP (ports, flags) are kept, the application payload is dropped. The
 original frame length is preserved in the record, so you still see **how long**
 a message was and **between whom** it flowed — just not what was inside.
 
+For unknown link types only the record timestamp and lengths are retained.
+For unsupported protocols only recognized outer headers are kept.
+
 The output is still a valid pcap and opens normally in Wireshark/ntopng (it
 shows `[Packet size limited during capture]` for the stripped payloads). Works
 for every target (`--to wireshark | ntopng | file | -`).
@@ -111,15 +118,16 @@ The defaults below are what a FRITZ!Box 6591 reports:
 
 ## Dumps
 
-Captures are written to `./dumps/`. When a new default capture starts, old
-`dump_*` folders are removed first. The `dumps/` folder and all `*.pcap`,
+The launcher creates a fresh directory under `./dumps/` for each recording.
+Earlier captures are preserved until you delete them. Direct Python file targets
+must be new files inside the project, with no symlinked path components. The `dumps/` folder and all `*.pcap`,
 `*.pcapng`, and `*.eth` files are git-ignored.
 
 ## Security notes
 
 - Only capture traffic on networks you own or are explicitly authorized to inspect.
 - Never commit `.env` or any packet dumps.
-- **Use HTTPS.** Plain HTTP sends the session token and every captured packet
+- **HTTPS is the default.** Setting `FRITZ_HTTPS=false` enables plain HTTP. Plain HTTP sends the session token and every captured packet
   across your LAN/Wi-Fi in clear text; the tool prints a warning when you do.
 - **TLS verification, first-run gotcha.** The login API (`login_sid.lua`)
   answers only on the box's **LAN IPv4** — the `fritz.box` hostname
